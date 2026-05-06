@@ -11,6 +11,7 @@ from .helper import AbstractMolecule, ResidueType, Molecule, Residue, GlobalSett
 
 _HY36_DIGITS_UPPER = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _HY36_DIGITS_LOWER = _HY36_DIGITS_UPPER.lower()
+_compiled_residue_link_build_templates = {}
 
 
 def _hy36_encode_pure(digits, value):
@@ -204,6 +205,77 @@ def _build_residue_type(cls):
         _find_the_force(frc, frc_all_final, cls)
 
 
+def _residue_build_template_signature(restype):
+    """
+    Build a lightweight signature for residue build template invalidation.
+    """
+    atom_names = tuple(atom.name for atom in restype.atoms)
+    linked_signature = tuple((atom.name, tuple(sorted(((key, len(value)) for key, value in atom.linked_atoms.items()),
+                                                     key=lambda x: repr(x[0]))))
+                             for atom in restype.atoms)
+    bonded_signature = tuple((key, len(value)) for key, value in sorted(restype.bonded_forces.items()))
+    checked_signature = tuple((key, len(value)) for key, value in sorted(restype.checked_list.items()))
+    return atom_names, linked_signature, bonded_signature, checked_signature
+
+
+def _compile_residue_build_template(restype):
+    """
+    Compile residue-internal build data to local atom indices.
+    """
+    atom2index = {atom: i for i, atom in enumerate(restype.atoms)}
+    atom_names = tuple(atom.name for atom in restype.atoms)
+
+    linked_atoms = []
+    for atom in restype.atoms:
+        atom_index = atom2index[atom]
+        for key, atons in atom.linked_atoms.items():
+            for aton in atons:
+                linked_atoms.append((atom_index, key, atom2index[aton]))
+
+    bonded_forces = Xdict()
+    for key, frc_entities in restype.bonded_forces.items():
+        bonded_forces[key] = []
+        for frc_entity in frc_entities:
+            finded_type = frc_entity.type
+            bonded_forces[key].append((tuple(atom2index[atom] for atom in frc_entity.atoms),
+                                       finded_type, finded_type.get_class_name(), frc_entity.contents))
+
+    checked = Xdict()
+    for key, pairs in restype.checked_list.items():
+        checked[key] = [tuple(restype.name2index(name) for name in pair) for pair in pairs]
+
+    return {
+        "signature": _residue_build_template_signature(restype),
+        "atom_names": atom_names,
+        "linked_atoms": linked_atoms,
+        "bonded_forces": bonded_forces,
+        "checked": checked,
+    }
+
+
+def _get_residue_build_template(restype):
+    """
+    Return the cached local-index build template for a ResidueType.
+    """
+    signature = _residue_build_template_signature(restype)
+    template = getattr(restype, "_compiled_residue_build_template", None)
+    if template is None or template.get("signature") != signature:
+        template = _compile_residue_build_template(restype)
+        setattr(restype, "_compiled_residue_build_template", template)
+    return template
+
+
+def _get_residue_atoms_from_template(residue, template):
+    """
+    Return residue atoms ordered like the compiled ResidueType template.
+    """
+    atom_names = template["atom_names"]
+    if len(residue.atoms) == len(atom_names) and all(
+            atom.name == atom_names[i] for i, atom in enumerate(residue.atoms)):
+        return residue.atoms
+    return [residue.name2atom(name) for name in atom_names]
+
+
 def _build_residue(cls, checked):
     """
 
@@ -214,28 +286,22 @@ def _build_residue(cls, checked):
         _build_residue_type(cls.type)
 
     try:
-        res_type_atom_map = Xdict({atom : cls.name2atom(atom.name) for atom in cls.type.atoms},
-            not_found_message="{} in the ResidueType is not in the Residue. \
-            You need to add the missing atoms before building.")
+        template = _get_residue_build_template(cls.type)
+        res_atoms = _get_residue_atoms_from_template(cls, template)
     except KeyError as ke:
         ke.args += ("Maybe there are missing atoms in your residue",)
         raise ke
 
-    for atom0, atom in res_type_atom_map.items():
-        for key in atom0.linked_atoms.keys():
-            for atomi in atom0.linked_atoms[key]:
-                atom.Link_Atom(key, res_type_atom_map[atomi])
+    for atom_index, key, aton_index in template["linked_atoms"]:
+        res_atoms[atom_index].Link_Atom(key, res_atoms[aton_index])
 
-    for key, frc_entities in cls.type.bonded_forces.items():
-        for frc_entity in frc_entities:
-            finded_atoms = [res_type_atom_map[atom] for atom in frc_entity.atoms]
-            finded_type = frc_entity.type
-            frc_name = finded_type.get_class_name()
+    for key, frc_entities in template["bonded_forces"].items():
+        for atom_indices, finded_type, frc_name, contents in frc_entities:
+            finded_atoms = [res_atoms[i] for i in atom_indices]
             cls.Add_Bonded_Force(finded_type.entity(finded_atoms, finded_type))
-            cls.bonded_forces[frc_name][-1].contents = frc_entity.contents
-        for pair in cls.type.checked_list.get(key, []):
-            checked[key].add("-".join([repr(cls.name2atom(name)) for name in pair]))
-
+            cls.bonded_forces[frc_name][-1].contents = contents
+        for pair in template["checked"].get(key, []):
+            checked[key].add("-".join([repr(res_atoms[i]) for i in pair]))
 
 def _build_reslink_preprosess(atom1, atom2):
     """ modify the linkage according to residue links """
@@ -271,10 +337,183 @@ def _build_reslink_preprosess(atom1, atom2):
                         atom1_linked_atom.Link_Atom(i + j, atom2_linked_atom)
                         atom2_linked_atom.Link_Atom(i + j, atom1_linked_atom)
 
-def _build_residue_link(cls, checked):
+
+def _is_protein_residue_type(restype):
+    """
+    Return whether a ResidueType is one of the configured protein residue types.
+    """
+    residue_names = GlobalSetting.PDBProteinResidueNames
+    name = restype.name
+    return name in residue_names or (len(name) > 1 and name[0] in ("N", "C") and name[1:] in residue_names)
+
+
+def _are_mainchain_residues_linked(molecule, left_residue, right_residue):
+    """
+    Return whether two adjacent protein residues are linked by tail-to-head atoms.
+    """
+    if not _is_protein_residue_type(left_residue.type) or not _is_protein_residue_type(right_residue.type):
+        return False
+    if left_residue.type.tail is None or right_residue.type.head is None:
+        return False
+    try:
+        left_tail = left_residue.name2atom(left_residue.type.tail)
+        right_head = right_residue.name2atom(right_residue.type.head)
+    except KeyError:
+        return False
+    return molecule.get_residue_link(left_tail, right_head) is not None
+
+
+def _get_mainchain_residue_link_context(reslink, molecule, residue_index):
+    """
+    Return the local protein mainchain context for a residue link, or None.
+    """
+    if molecule is None or residue_index is None:
+        return None
+
+    atom1, atom2 = reslink.atom1, reslink.atom2
+    residue1, residue2 = atom1.residue, atom2.residue
+    if residue1 is residue2 or residue1 not in residue_index or residue2 not in residue_index:
+        return None
+    if not _is_protein_residue_type(residue1.type) or not _is_protein_residue_type(residue2.type):
+        return None
+
+    if residue1.type.tail == atom1.name and residue2.type.head == atom2.name:
+        tail_residue, head_residue = residue1, residue2
+        tail_atom_name, head_atom_name = atom1.name, atom2.name
+    elif residue2.type.tail == atom2.name and residue1.type.head == atom1.name:
+        tail_residue, head_residue = residue2, residue1
+        tail_atom_name, head_atom_name = atom2.name, atom1.name
+    else:
+        return None
+
+    tail_index = residue_index[tail_residue]
+    head_index = residue_index[head_residue]
+    if head_index != tail_index + 1:
+        return None
+
+    previous_residue = None
+    if tail_index > 0:
+        candidate = molecule.residues[tail_index - 1]
+        if _are_mainchain_residues_linked(molecule, candidate, tail_residue):
+            previous_residue = candidate
+
+    next_residue = None
+    if head_index + 1 < len(molecule.residues):
+        candidate = molecule.residues[head_index + 1]
+        if _are_mainchain_residues_linked(molecule, head_residue, candidate):
+            next_residue = candidate
+
+    return {
+        "residues": (previous_residue, tail_residue, head_residue, next_residue),
+        "tail_atom_name": tail_atom_name,
+        "head_atom_name": head_atom_name,
+    }
+
+
+def _residue_link_build_template_signature(context):
+    """
+    Build a lightweight signature for residue-link template invalidation.
+    """
+    residue_signatures = tuple(_residue_build_template_signature(residue.type) if residue is not None else None
+                               for residue in context["residues"])
+    force_signature = tuple((frc.get_class_name(), len(frc.get_all_types())) for frc in GlobalSetting.BondedForces)
+    return residue_signatures, force_signature
+
+
+def _residue_link_build_template_key(context):
+    """
+    Return a cache key for a protein mainchain residue-link context.
+    """
+    return ("mainchain",
+            tuple(residue.type if residue is not None else None for residue in context["residues"]),
+            context["tail_atom_name"],
+            context["head_atom_name"])
+
+
+def _residue_link_atom_ref(atom, residues):
+    """
+    Convert an atom in a local link context to (context_slot, local_atom_index).
+    """
+    for slot, residue in enumerate(residues):
+        if residue is not None and atom.residue is residue:
+            return slot, residue.type.name2index(atom.name)
+    raise KeyError(atom)
+
+
+def _compile_residue_link_build_template(context, generated_candidates):
+    """
+    Compile generated residue-link topology candidates to local atom references.
+    """
+    residues = context["residues"]
+    candidates = Xdict()
+    for frc_name, backups in generated_candidates.items():
+        candidates[frc_name] = []
+        for backup in backups:
+            candidates[frc_name].append(tuple(_residue_link_atom_ref(atom, residues) for atom in backup))
+
+    return {
+        "signature": _residue_link_build_template_signature(context),
+        "atom_names": tuple(tuple(atom.name for atom in residue.type.atoms) if residue is not None else None
+                            for residue in residues),
+        "candidates": candidates,
+    }
+
+
+def _get_residue_link_context_atoms(context, template):
+    """
+    Return atoms for each residue in a residue-link context in template order.
+    """
+    context_atoms = []
+    for residue, atom_names in zip(context["residues"], template["atom_names"]):
+        if residue is None:
+            context_atoms.append(None)
+        elif len(residue.atoms) == len(atom_names) and all(
+                atom.name == atom_names[i] for i, atom in enumerate(residue.atoms)):
+            context_atoms.append(residue.atoms)
+        else:
+            context_atoms.append([residue.name2atom(name) for name in atom_names])
+    return context_atoms
+
+
+def _build_residue_link_from_template(reslink, checked, context, template):
+    """
+    Expand a cached residue-link candidate template and build forces with the original find path.
+    """
+    context_atoms = _get_residue_link_context_atoms(context, template)
+    for frc in GlobalSetting.BondedForces:
+        frc_name = frc.get_class_name()
+        frc_all = []
+        for backup_refs in template["candidates"].get(frc_name, []):
+            backup = [context_atoms[slot][atom_index] for slot, atom_index in backup_refs]
+            backuphash = "-".join([repr(atom) for atom in backup])
+            if backuphash not in checked[frc_name]:
+                frc_all.append(backup)
+                checked[frc_name].add(backuphash)
+        if frc_all:
+            frc_all_final = _get_frc_all_final(frc, frc_all)
+            _find_the_force(frc, frc_all_final, reslink)
+
+
+def _try_build_residue_link_from_template(reslink, checked, context):
+    """
+    Try to build a residue link from the private mainchain template cache.
+    """
+    key = _residue_link_build_template_key(context)
+    template = _compiled_residue_link_build_templates.get(key)
+    if template is None or template.get("signature") != _residue_link_build_template_signature(context):
+        return False
+    try:
+        _build_residue_link_from_template(reslink, checked, context, template)
+    except KeyError:
+        return False
+    return True
+
+
+def _build_residue_link_uncached(cls, checked, collect_template=False):
     """
         build bonded force for residue link
     """
+    generated_candidates = Xdict()
     for frc in GlobalSetting.BondedForces:
         far = frc.far
         atom1_friends = { atom for i in range(2, far + 1) for atom in cls.atom1.linked_atoms[i]}
@@ -295,11 +534,31 @@ def _build_residue_link(cls, checked):
                     _check_backup(backups, atom1, top_matrix, i, d)
             for backup in backups[len(top) - 1]:
                 backuphash = "-".join([repr(atom) for atom in backup])
+                if collect_template:
+                    generated_candidates.setdefault(frc.get_class_name(), []).append(backup)
                 if backuphash not in checked[frc.get_class_name()]:
                     frc_all.append(backup)
                     checked[frc.get_class_name()].add(backuphash)
         frc_all_final = _get_frc_all_final(frc, frc_all)
         _find_the_force(frc, frc_all_final, cls)
+    return generated_candidates
+
+
+def _build_residue_link(cls, checked, molecule=None, residue_index=None):
+    """
+        build bonded force for residue link
+    """
+    context = _get_mainchain_residue_link_context(cls, molecule, residue_index)
+    if context is not None and _try_build_residue_link_from_template(cls, checked, context):
+        return
+
+    generated_candidates = _build_residue_link_uncached(cls, checked, context is not None)
+    if context is not None:
+        try:
+            template = _compile_residue_link_build_template(context, generated_candidates)
+        except KeyError:
+            return
+        _compiled_residue_link_build_templates[_residue_link_build_template_key(context)] = template
 
 
 def _build_molecule(cls):
@@ -317,8 +576,9 @@ def _build_molecule(cls):
     for link in cls.residue_links:
         atom1, atom2 = link.atom1, link.atom2
         _build_reslink_preprosess(atom1, atom2)
+    residue_index = {residue: i for i, residue in enumerate(cls.residues)}
     for link in cls.residue_links:
-        _build_residue_link(link, checked)
+        _build_residue_link(link, checked, cls, residue_index)
 
     cls.bonded_forces = {frc.get_class_name(): [] for frc in GlobalSetting.BondedForces}
     for key in cls.bonded_forces:
