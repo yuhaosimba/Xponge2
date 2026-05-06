@@ -46,3 +46,7 @@ compiled_forces["angle"] = [(i, j, k, force_constant, theta), ...]
 Writers and MindSPONGE conversion can consume these arrays directly, avoiding repeated `atom_index[atom]` lookups and repeated access through `BondedForceEntity` objects.
 
 This is the largest change and should remain a later phase. It should preserve the existing object graph for compatibility while allowing fast paths for large systems.
+
+Implemented scope: the first compiled topology layer adds an optional `pybind11` backend plus a Python wrapper module, `Xponge.compiled_topology`. It compiles the existing built molecule into writer-ready integer arrays for `bond`, `angle`, `dihedral`, `nb14`, and CSR-style `exclude` lists.
+
+`save_sponge_input(..., use_compiled=True)` uses these arrays for the core bonded/exclude files while keeping all non-core writers on the existing Python path. The public default remains unchanged. The optional C++ backend currently accelerates CSR packing when available; the Python fallback keeps the same interface when the extension is not installed.

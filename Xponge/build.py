@@ -681,24 +681,37 @@ def get_mindsponge_system_energy(cls, use_pbc=False):
     return system, energy
 
 
-def save_sponge_input(cls, prefix=None, dirname="."):
+def save_sponge_input(cls, prefix=None, dirname=".", use_compiled=False):
     """
     This **function** saves the iput object as SPONGE inputs
 
     :param cls: the object to save
     :param prefix: the prefix of the output files
     :param dirname: the directory to save the output files
+    :param use_compiled: whether to use the compiled topology fast writer for supported core files
     :return: the molecule instance built
     """
     if isinstance(cls, Molecule):
         mol = cls
         build_bonded_force(cls)
+        compiled_topology = None
+        compiled_writer_keys = set()
+        if use_compiled:
+            try:
+                from .compiled_topology import CORE_WRITER_KEYS, compile_bonded_topology
+                compiled_topology = compile_bonded_topology(cls)
+                compiled_writer_keys = CORE_WRITER_KEYS
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                warn(f"Compiled topology writer failed and standard writer will be used: {exc}")
 
         if not prefix:
             prefix = cls.name
 
         for key, func in getattr(Molecule, "_save_functions").items():
-            towrite = func(cls)
+            if compiled_topology is not None and key in compiled_writer_keys:
+                towrite = compiled_topology.write_sponge_input(key)
+            else:
+                towrite = func(cls)
             if towrite:
                 f = Xopen(os.path.join(dirname, prefix + "_" + key + ".txt"), "w")
                 f.write(towrite)
@@ -707,13 +720,13 @@ def save_sponge_input(cls, prefix=None, dirname="."):
     elif isinstance(cls, Residue):
         mol = Molecule(name=cls.name)
         mol.Add_Residue(cls)
-        save_sponge_input(mol, prefix, dirname)
+        save_sponge_input(mol, prefix, dirname, use_compiled)
 
     elif isinstance(cls, ResidueType):
         residue = Residue(cls, name=cls.name)
         for atom in cls.atoms:
             residue.Add_Atom(atom)
-        mol = save_sponge_input(residue, prefix, dirname)
+        mol = save_sponge_input(residue, prefix, dirname, use_compiled)
 
     return mol
 

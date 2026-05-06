@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64,<77", "wheel"]
+requires = ["setuptools>=64,<77", "wheel", "pybind11>=2.10"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -13,7 +13,8 @@ authors = [
 ]
 urls = { Homepage = "https://gitee.com/gao_hyp_xyj_admin/xponge" }
 classifiers = [
-    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
     "Development Status :: 5 - Production/Stable",
     "Operating System :: OS Independent",
 ]
@@ -34,6 +35,9 @@ extra = [
     "pyscf>=2.11.0",
     "rdkit>=2025.9.3",
     "mokda-xpongelib>=1.2.5.0",
+]
+compiled = [
+    "pybind11>=2.10",
 ]
 
 [dependency-groups]
