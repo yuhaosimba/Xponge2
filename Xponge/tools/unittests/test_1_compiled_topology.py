@@ -5,7 +5,9 @@
 __all__ = ["test_compiled_topology_arrays_for_tip3p",
            "test_compiled_save_matches_standard_tip3p",
            "test_compiled_save_matches_standard_peptide",
-           "test_compiled_save_falls_back_without_backend"]
+           "test_compiled_save_matches_standard_disulfide_fallback",
+           "test_compiled_save_falls_back_without_backend",
+           "test_compiled_save_skips_molecule_residue_build_for_tip3p"]
 
 
 def _read_core_outputs(dirname, prefix):
@@ -69,6 +71,25 @@ def test_compiled_save_matches_standard_peptide():
         assert _read_core_outputs(old_dir, "pep") == _read_core_outputs(compiled_dir, "pep")
 
 
+def test_compiled_save_matches_standard_disulfide_fallback():
+    """Unsupported non-mainchain links should be merged through fallback forces."""
+    import tempfile
+    import Xponge
+    import Xponge.forcefield.amber.ff14sb
+
+    with tempfile.TemporaryDirectory() as old_dir, tempfile.TemporaryDirectory() as compiled_dir:
+        cyx = Xponge.ResidueType.get_type("CYX")
+        mol = Xponge.Molecule("compiled_cyx2")
+        mol.Add_Residue(cyx)
+        mol.Add_Residue(cyx)
+        mol.Add_Residue_Link(mol.residues[0].SG, mol.residues[1].SG)
+
+        Xponge.save_sponge_input(mol, "cyx", old_dir)
+        Xponge.save_sponge_input(mol, "cyx", compiled_dir, use_compiled=True)
+
+        assert _read_core_outputs(old_dir, "cyx") == _read_core_outputs(compiled_dir, "cyx")
+
+
 def test_compiled_save_falls_back_without_backend():
     """use_compiled=True should work when the optional C++ backend is unavailable."""
     import tempfile
@@ -89,3 +110,26 @@ def test_compiled_save_falls_back_without_backend():
             assert _read_core_outputs(old_dir, "wat") == _read_core_outputs(compiled_dir, "wat")
     finally:
         compiled_topology._BACKEND = old_backend
+
+
+def test_compiled_save_skips_molecule_residue_build_for_tip3p():
+    """use_compiled=True should not build molecule residue BondedForceEntity objects."""
+    import tempfile
+    import Xponge
+    import Xponge.build as build
+    import Xponge.forcefield.amber.tip3p
+
+    old_build_residue = build._build_residue
+
+    def fail_build_residue(*_args, **_kwargs):
+        raise AssertionError("_build_residue should not be called by compiled fast path")
+
+    build._build_residue = fail_build_residue
+    try:
+        with tempfile.TemporaryDirectory() as compiled_dir:
+            mol = Xponge.Molecule("compiled_fast_wat")
+            mol.Add_Residue(Xponge.ResidueType.get_type("WAT"))
+
+            Xponge.save_sponge_input(mol, "wat", compiled_dir, use_compiled=True)
+    finally:
+        build._build_residue = old_build_residue

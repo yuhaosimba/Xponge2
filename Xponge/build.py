@@ -693,16 +693,17 @@ def save_sponge_input(cls, prefix=None, dirname=".", use_compiled=False):
     """
     if isinstance(cls, Molecule):
         mol = cls
-        build_bonded_force(cls)
         compiled_topology = None
         compiled_writer_keys = set()
         if use_compiled:
             try:
-                from .compiled_topology import CORE_WRITER_KEYS, compile_bonded_topology
-                compiled_topology = compile_bonded_topology(cls)
+                from .compiled_topology import CORE_WRITER_KEYS, compile_bonded_topology_fast
+                compiled_topology = compile_bonded_topology_fast(cls)
                 compiled_writer_keys = CORE_WRITER_KEYS
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 warn(f"Compiled topology writer failed and standard writer will be used: {exc}")
+        if compiled_topology is None:
+            build_bonded_force(cls)
 
         if not prefix:
             prefix = cls.name

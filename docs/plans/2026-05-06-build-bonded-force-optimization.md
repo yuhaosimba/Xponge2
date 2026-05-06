@@ -50,3 +50,7 @@ This is the largest change and should remain a later phase. It should preserve t
 Implemented scope: the first compiled topology layer adds an optional `pybind11` backend plus a Python wrapper module, `Xponge.compiled_topology`. It compiles the existing built molecule into writer-ready integer arrays for `bond`, `angle`, `dihedral`, `nb14`, and CSR-style `exclude` lists.
 
 `save_sponge_input(..., use_compiled=True)` uses these arrays for the core bonded/exclude files while keeping all non-core writers on the existing Python path. The public default remains unchanged. The optional C++ backend currently accelerates CSR packing when available; the Python fallback keeps the same interface when the extension is not installed.
+
+Follow-up implementation: `use_compiled=True` now calls `compile_bonded_topology_fast`, which expands all residue-internal bonded forces directly from cached `ResidueType` templates and avoids materializing residue-level `BondedForceEntity` objects. Unsupported residue links, including disulfide links, are handled through a link-only fallback and then merged into the compiled arrays. This preserves the default object-building path while making the explicit compiled writer path substantially cheaper for large solvated systems.
+
+7K4D 10 A TIP3P follow-up benchmark: standard `save_sponge_input` build+writer took 84.78 s, while `save_sponge_input(..., use_compiled=True)` took 26.03 s with byte-identical `bond`, `angle`, `dihedral`, `nb14`, and `exclude` outputs. This is a 3.26x speedup for the build+core-writer path.

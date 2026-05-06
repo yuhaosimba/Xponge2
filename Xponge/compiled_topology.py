@@ -49,6 +49,76 @@ def _int_vector(values):
     return np.empty((0,), dtype=np.int32)
 
 
+def _append_bond_array(atom_rows, param_rows, atoms, contents):
+    if contents["k"] == 0:
+        return
+    if atoms[0] > atoms[-1]:
+        atoms = list(reversed(atoms))
+    atom_rows.append([atoms[0], atoms[1]])
+    param_rows.append([contents["k"], contents["b"]])
+
+
+def _append_angle_array(atom_rows, param_rows, atoms, contents):
+    if contents["k"] == 0:
+        return
+    if atoms[0] > atoms[-1]:
+        atoms = list(reversed(atoms))
+    atom_rows.append([atoms[0], atoms[1], atoms[2]])
+    param_rows.append([contents["k"], contents["b"]])
+
+
+def _append_dihedral_array(atom_rows, periodicities, param_rows, atoms, contents):
+    if atoms[0] > atoms[-1]:
+        atoms = list(reversed(atoms))
+    atom_row = [atoms[0], atoms[1], atoms[2], atoms[3]]
+    if contents.get("multiple_numbers", None):
+        for i in range(contents["multiple_numbers"]):
+            if contents["ks"][i] == 0:
+                continue
+            atom_rows.append(atom_row)
+            periodicities.append(contents["periodicitys"][i])
+            param_rows.append([contents["ks"][i], contents["phi0s"][i]])
+    elif contents["k"] != 0:
+        atom_rows.append(atom_row)
+        periodicities.append(contents["periodicity"])
+        param_rows.append([contents["k"], contents["phi0"]])
+
+
+def _append_nb14_array(atom_rows, param_rows, atoms, contents):
+    if contents["kLJ"] == 0 or contents["kee"] == 0:
+        return
+    if atoms[0] > atoms[-1]:
+        atoms = list(reversed(atoms))
+    atom_rows.append([atoms[0], atoms[1]])
+    param_rows.append([contents["kLJ"], contents["kee"]])
+
+
+def _append_force_array(force_name, arrays, atoms, contents):
+    if force_name == "bond":
+        _append_bond_array(arrays["bond_atoms"], arrays["bond_params"], atoms, contents)
+    elif force_name == "angle":
+        _append_angle_array(arrays["angle_atoms"], arrays["angle_params"], atoms, contents)
+    elif force_name in ("dihedral", "improper"):
+        _append_dihedral_array(arrays["dihedral_atoms"], arrays["dihedral_periodicity"],
+                               arrays["dihedral_params"], atoms, contents)
+    elif force_name == "nb14":
+        _append_nb14_array(arrays["nb14_atoms"], arrays["nb14_params"], atoms, contents)
+
+
+def _new_array_lists():
+    return {
+        "bond_atoms": [],
+        "bond_params": [],
+        "angle_atoms": [],
+        "angle_params": [],
+        "dihedral_atoms": [],
+        "dihedral_periodicity": [],
+        "dihedral_params": [],
+        "nb14_atoms": [],
+        "nb14_params": [],
+    }
+
+
 @dataclass
 class CompiledTopology:
     """
@@ -256,6 +326,100 @@ def _compile_exclude_arrays(mol):
         indices.extend(row)
         offsets.append(len(indices))
     return np.asarray(offsets, dtype=np.int32), np.asarray(indices, dtype=np.int32), False
+
+
+def _residue_atoms_for_template(residue, template):
+    atom_names = template["atom_names"]
+    if len(residue.atoms) == len(atom_names) and all(
+            atom.name == atom_names[i] for i, atom in enumerate(residue.atoms)):
+        return residue.atoms
+    return [residue.name2atom(name) for name in atom_names]
+
+
+def _prepare_fast_molecule_state(mol):
+    mol.get_atoms()
+    mol.atom_index = {mol.atoms[i]: i for i in range(len(mol.atoms))}
+
+
+def _expand_residue_templates(mol, checked, arrays):
+    from . import build
+
+    for residue in mol.residues:
+        if not residue.type.built:
+            build.build_bonded_force(residue.type)
+        template = build._get_residue_build_template(residue.type)
+        residue_atoms = _residue_atoms_for_template(residue, template)
+        residue_indices = [mol.atom_index[atom] for atom in residue_atoms]
+
+        for atom_index, key, aton_index in template["linked_atoms"]:
+            residue_atoms[atom_index].Link_Atom(key, residue_atoms[aton_index])
+
+        for force_name, force_entities in template["bonded_forces"].items():
+            for atom_indices, _finded_type, frc_name, contents in force_entities:
+                atoms = [residue_indices[i] for i in atom_indices]
+                _append_force_array(frc_name, arrays, atoms, contents)
+            for pair in template["checked"].get(force_name, []):
+                checked[force_name].add("-".join([repr(residue_atoms[i]) for i in pair]))
+
+
+def _build_link_fallback_forces(mol, checked, arrays):
+    from . import build
+    from .helper import GlobalSetting
+
+    if not mol.residue_links:
+        return
+
+    residue_index = {residue: i for i, residue in enumerate(mol.residues)}
+    for link in mol.residue_links:
+        link.bonded_forces = {frc.get_class_name(): [] for frc in GlobalSetting.BondedForces}
+        build._build_reslink_preprosess(link.atom1, link.atom2)
+    for link in mol.residue_links:
+        build._build_residue_link(link, checked, mol, residue_index)
+        for force_name, forces in link.bonded_forces.items():
+            for force in forces:
+                atoms = [mol.atom_index[atom] for atom in force.atoms]
+                _append_force_array(force_name, arrays, atoms, force.contents)
+
+
+def _arrays_to_compiled_topology(mol, arrays, backend_used, fallback_reason):
+    exclude_offsets, exclude_indices, exclude_backend_used = _compile_exclude_arrays(mol)
+    return CompiledTopology(
+        atom_count=len(mol.atoms),
+        bond_atoms=_int_array(arrays["bond_atoms"], 2),
+        bond_params=_float_array(arrays["bond_params"], 2),
+        angle_atoms=_int_array(arrays["angle_atoms"], 3),
+        angle_params=_float_array(arrays["angle_params"], 2),
+        dihedral_atoms=_int_array(arrays["dihedral_atoms"], 4),
+        dihedral_periodicity=_int_vector(arrays["dihedral_periodicity"]),
+        dihedral_params=_float_array(arrays["dihedral_params"], 2),
+        nb14_atoms=_int_array(arrays["nb14_atoms"], 2),
+        nb14_params=_float_array(arrays["nb14_params"], 2),
+        exclude_offsets=exclude_offsets,
+        exclude_indices=exclude_indices,
+        backend_used=backend_used or exclude_backend_used,
+        fallback_reason=fallback_reason,
+    )
+
+
+def compile_bonded_topology_fast(mol):
+    """
+    Compile a Molecule without materializing residue-level BondedForceEntity objects.
+    """
+    from .helper import GlobalSetting
+
+    _prepare_fast_molecule_state(mol)
+    checked = {frc.get_class_name(): set() for frc in GlobalSetting.BondedForces}
+    arrays = _new_array_lists()
+
+    _expand_residue_templates(mol, checked, arrays)
+    _build_link_fallback_forces(mol, checked, arrays)
+
+    return _arrays_to_compiled_topology(
+        mol,
+        arrays,
+        backend_used=_BACKEND is not None,
+        fallback_reason=None if _BACKEND is not None else "optional C++ backend unavailable",
+    )
 
 
 def compile_bonded_topology(mol):
