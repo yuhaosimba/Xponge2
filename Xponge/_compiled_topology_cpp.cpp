@@ -18,6 +18,29 @@ py::array_t<std::int32_t> vector_to_array(const std::vector<std::int32_t>& value
     return array;
 }
 
+py::array_t<double> vector_to_array(const std::vector<double>& values) {
+    py::array_t<double> array(values.size());
+    auto* data = static_cast<double*>(array.request().ptr);
+    std::copy(values.begin(), values.end(), data);
+    return array;
+}
+
+py::array_t<std::int32_t> vector_to_matrix(const std::vector<std::int32_t>& values, std::int32_t width) {
+    py::array_t<std::int32_t> array({static_cast<py::ssize_t>(values.size() / width),
+                                     static_cast<py::ssize_t>(width)});
+    auto* data = static_cast<std::int32_t*>(array.request().ptr);
+    std::copy(values.begin(), values.end(), data);
+    return array;
+}
+
+py::array_t<double> vector_to_matrix(const std::vector<double>& values, std::int32_t width) {
+    py::array_t<double> array({static_cast<py::ssize_t>(values.size() / width),
+                               static_cast<py::ssize_t>(width)});
+    auto* data = static_cast<double*>(array.request().ptr);
+    std::copy(values.begin(), values.end(), data);
+    return array;
+}
+
 py::tuple rows_to_csr(std::int32_t atom_count, const std::vector<std::vector<std::int32_t>>& rows) {
     std::vector<std::int32_t> offsets;
     std::vector<std::int32_t> indices;
@@ -35,6 +58,141 @@ py::tuple rows_to_csr(std::int32_t atom_count, const std::vector<std::vector<std
     }
 
     return py::make_tuple(vector_to_array(offsets), vector_to_array(indices));
+}
+
+py::tuple rows_to_csr_from_pairs(
+        std::int32_t atom_count,
+        py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> pairs) {
+    auto pair_info = pairs.unchecked<2>();
+    std::vector<std::vector<std::int32_t>> rows(static_cast<std::size_t>(atom_count));
+
+    for (py::ssize_t i = 0; i < pair_info.shape(0); ++i) {
+        std::int32_t a = pair_info(i, 0);
+        std::int32_t b = pair_info(i, 1);
+        if (a == b) {
+            continue;
+        }
+        if (a > b) {
+            std::swap(a, b);
+        }
+        rows[static_cast<std::size_t>(a)].push_back(b);
+    }
+
+    return rows_to_csr(atom_count, rows);
+}
+
+py::tuple expand_residue_templates(
+        py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> residue_atoms,
+        py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> bond_local,
+        py::array_t<double, py::array::c_style | py::array::forcecast> bond_params,
+        py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> angle_local,
+        py::array_t<double, py::array::c_style | py::array::forcecast> angle_params,
+        py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> dihedral_local,
+        py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> dihedral_periodicity,
+        py::array_t<double, py::array::c_style | py::array::forcecast> dihedral_params,
+        py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> nb14_local,
+        py::array_t<double, py::array::c_style | py::array::forcecast> nb14_params) {
+    auto residue_info = residue_atoms.unchecked<2>();
+    auto bond_local_info = bond_local.unchecked<2>();
+    auto bond_param_info = bond_params.unchecked<2>();
+    auto angle_local_info = angle_local.unchecked<2>();
+    auto angle_param_info = angle_params.unchecked<2>();
+    auto dihedral_local_info = dihedral_local.unchecked<2>();
+    auto dihedral_periodicity_info = dihedral_periodicity.unchecked<1>();
+    auto dihedral_param_info = dihedral_params.unchecked<2>();
+    auto nb14_local_info = nb14_local.unchecked<2>();
+    auto nb14_param_info = nb14_params.unchecked<2>();
+
+    const auto residue_count = residue_info.shape(0);
+
+    std::vector<std::int32_t> bond_atoms_out;
+    std::vector<double> bond_params_out;
+    std::vector<std::int32_t> angle_atoms_out;
+    std::vector<double> angle_params_out;
+    std::vector<std::int32_t> dihedral_atoms_out;
+    std::vector<std::int32_t> dihedral_periodicity_out;
+    std::vector<double> dihedral_params_out;
+    std::vector<std::int32_t> nb14_atoms_out;
+    std::vector<double> nb14_params_out;
+
+    bond_atoms_out.reserve(static_cast<std::size_t>(residue_count * bond_local_info.shape(0) * 2));
+    bond_params_out.reserve(static_cast<std::size_t>(residue_count * bond_local_info.shape(0) * 2));
+    angle_atoms_out.reserve(static_cast<std::size_t>(residue_count * angle_local_info.shape(0) * 3));
+    angle_params_out.reserve(static_cast<std::size_t>(residue_count * angle_local_info.shape(0) * 2));
+    dihedral_atoms_out.reserve(static_cast<std::size_t>(residue_count * dihedral_local_info.shape(0) * 4));
+    dihedral_periodicity_out.reserve(static_cast<std::size_t>(residue_count * dihedral_local_info.shape(0)));
+    dihedral_params_out.reserve(static_cast<std::size_t>(residue_count * dihedral_local_info.shape(0) * 2));
+    nb14_atoms_out.reserve(static_cast<std::size_t>(residue_count * nb14_local_info.shape(0) * 2));
+    nb14_params_out.reserve(static_cast<std::size_t>(residue_count * nb14_local_info.shape(0) * 2));
+
+    for (py::ssize_t residue = 0; residue < residue_count; ++residue) {
+        for (py::ssize_t row = 0; row < bond_local_info.shape(0); ++row) {
+            std::int32_t a = residue_info(residue, bond_local_info(row, 0));
+            std::int32_t b = residue_info(residue, bond_local_info(row, 1));
+            if (a > b) {
+                std::swap(a, b);
+            }
+            bond_atoms_out.push_back(a);
+            bond_atoms_out.push_back(b);
+            bond_params_out.push_back(bond_param_info(row, 0));
+            bond_params_out.push_back(bond_param_info(row, 1));
+        }
+
+        for (py::ssize_t row = 0; row < angle_local_info.shape(0); ++row) {
+            std::int32_t a = residue_info(residue, angle_local_info(row, 0));
+            std::int32_t b = residue_info(residue, angle_local_info(row, 1));
+            std::int32_t c = residue_info(residue, angle_local_info(row, 2));
+            if (a > c) {
+                std::swap(a, c);
+            }
+            angle_atoms_out.push_back(a);
+            angle_atoms_out.push_back(b);
+            angle_atoms_out.push_back(c);
+            angle_params_out.push_back(angle_param_info(row, 0));
+            angle_params_out.push_back(angle_param_info(row, 1));
+        }
+
+        for (py::ssize_t row = 0; row < dihedral_local_info.shape(0); ++row) {
+            std::int32_t a = residue_info(residue, dihedral_local_info(row, 0));
+            std::int32_t b = residue_info(residue, dihedral_local_info(row, 1));
+            std::int32_t c = residue_info(residue, dihedral_local_info(row, 2));
+            std::int32_t d = residue_info(residue, dihedral_local_info(row, 3));
+            if (a > d) {
+                std::swap(a, d);
+                std::swap(b, c);
+            }
+            dihedral_atoms_out.push_back(a);
+            dihedral_atoms_out.push_back(b);
+            dihedral_atoms_out.push_back(c);
+            dihedral_atoms_out.push_back(d);
+            dihedral_periodicity_out.push_back(dihedral_periodicity_info(row));
+            dihedral_params_out.push_back(dihedral_param_info(row, 0));
+            dihedral_params_out.push_back(dihedral_param_info(row, 1));
+        }
+
+        for (py::ssize_t row = 0; row < nb14_local_info.shape(0); ++row) {
+            std::int32_t a = residue_info(residue, nb14_local_info(row, 0));
+            std::int32_t b = residue_info(residue, nb14_local_info(row, 1));
+            if (a > b) {
+                std::swap(a, b);
+            }
+            nb14_atoms_out.push_back(a);
+            nb14_atoms_out.push_back(b);
+            nb14_params_out.push_back(nb14_param_info(row, 0));
+            nb14_params_out.push_back(nb14_param_info(row, 1));
+        }
+    }
+
+    return py::make_tuple(
+        vector_to_matrix(bond_atoms_out, 2),
+        vector_to_matrix(bond_params_out, 2),
+        vector_to_matrix(angle_atoms_out, 3),
+        vector_to_matrix(angle_params_out, 2),
+        vector_to_matrix(dihedral_atoms_out, 4),
+        vector_to_array(dihedral_periodicity_out),
+        vector_to_matrix(dihedral_params_out, 2),
+        vector_to_matrix(nb14_atoms_out, 2),
+        vector_to_matrix(nb14_params_out, 2));
 }
 
 struct BondRecord {
@@ -187,6 +345,13 @@ std::string format_exclude(std::int32_t atom_count,
 PYBIND11_MODULE(_compiled_topology_cpp, m) {
     m.doc() = "Optional C++ helpers for Xponge compiled topology arrays";
     m.def("rows_to_csr", &rows_to_csr, py::arg("atom_count"), py::arg("rows"));
+    m.def("rows_to_csr_from_pairs", &rows_to_csr_from_pairs, py::arg("atom_count"), py::arg("pairs"));
+    m.def("expand_residue_templates", &expand_residue_templates,
+          py::arg("residue_atoms"),
+          py::arg("bond_local"), py::arg("bond_params"),
+          py::arg("angle_local"), py::arg("angle_params"),
+          py::arg("dihedral_local"), py::arg("dihedral_periodicity"), py::arg("dihedral_params"),
+          py::arg("nb14_local"), py::arg("nb14_params"));
     m.def("format_bond", &format_bond, py::arg("atoms"), py::arg("params"));
     m.def("format_angle", &format_angle, py::arg("atoms"), py::arg("params"));
     m.def("format_dihedral", &format_dihedral, py::arg("atoms"), py::arg("periodicity"), py::arg("params"));

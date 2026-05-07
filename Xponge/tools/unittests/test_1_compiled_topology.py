@@ -7,7 +7,9 @@ __all__ = ["test_compiled_topology_arrays_for_tip3p",
            "test_compiled_save_matches_standard_peptide",
            "test_compiled_save_matches_standard_disulfide_fallback",
            "test_compiled_save_falls_back_without_backend",
-           "test_compiled_save_skips_molecule_residue_build_for_tip3p"]
+           "test_compiled_save_skips_molecule_residue_build_for_tip3p",
+           "test_compiled_fast_exclude_uses_integer_topology",
+           "test_compiled_mainchain_link_templates_reduce_uncached_search"]
 
 
 def _read_core_outputs(dirname, prefix):
@@ -133,3 +135,54 @@ def test_compiled_save_skips_molecule_residue_build_for_tip3p():
             Xponge.save_sponge_input(mol, "wat", compiled_dir, use_compiled=True)
     finally:
         build._build_residue = old_build_residue
+
+
+def test_compiled_fast_exclude_uses_integer_topology():
+    """Fast compiled save should not call the old linked_atoms exclude scan."""
+    import tempfile
+    import Xponge
+    import Xponge.compiled_topology as compiled_topology
+    import Xponge.forcefield.amber.tip3p
+
+    old_exclude_rows = compiled_topology._exclude_rows
+
+    def fail_exclude_rows(*_args, **_kwargs):
+        raise AssertionError("_exclude_rows should not be called by compiled fast path")
+
+    compiled_topology._exclude_rows = fail_exclude_rows
+    try:
+        with tempfile.TemporaryDirectory() as compiled_dir:
+            mol = Xponge.Molecule("compiled_direct_exclude_wat")
+            mol.Add_Residue(Xponge.ResidueType.get_type("WAT"))
+
+            Xponge.save_sponge_input(mol, "wat", compiled_dir, use_compiled=True)
+    finally:
+        compiled_topology._exclude_rows = old_exclude_rows
+
+
+def test_compiled_mainchain_link_templates_reduce_uncached_search():
+    """Repeated peptide mainchain links should use writer templates after first contexts."""
+    import tempfile
+    import Xponge
+    import Xponge.build as build
+    import Xponge.compiled_topology as compiled_topology
+    import Xponge.forcefield.amber.ff14sb
+
+    build._compiled_residue_link_build_templates.clear()
+    mol = Xponge.get_peptide_from_sequence("AAAAAAAAAA")
+    link_count = len(mol.residue_links)
+    old_uncached = build._build_residue_link_uncached
+    calls = {"count": 0}
+
+    def counted_uncached(*args, **kwargs):
+        calls["count"] += 1
+        return old_uncached(*args, **kwargs)
+
+    build._build_residue_link_uncached = counted_uncached
+    try:
+        with tempfile.TemporaryDirectory() as compiled_dir:
+            Xponge.save_sponge_input(mol, "pep", compiled_dir, use_compiled=True)
+    finally:
+        build._build_residue_link_uncached = old_uncached
+
+    assert 0 < calls["count"] < link_count
